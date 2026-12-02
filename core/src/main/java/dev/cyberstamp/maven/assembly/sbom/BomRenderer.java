@@ -1,9 +1,12 @@
 package dev.cyberstamp.maven.assembly.sbom;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -63,8 +66,15 @@ import org.cyclonedx.model.metadata.ToolInformation;
  * name copies by id, so an entry always lists the specific copies its
  * component depends on. A component whose dependencies are unknown gets no
  * entry unless an edge starts from it (an empty entry would declare that it
- * has none); the main component depends on every top-level component that no
- * edge points to.
+ * has none); the main component depends on every top-level component in a
+ * source strongly connected component (SCC) of the top-level dependency
+ * graph, i.e. one no edge enters from a different SCC. On an acyclic graph
+ * every SCC is a single node, so this reduces to the familiar in-degree-zero
+ * rule; it additionally reaches cycles that nothing outside them points to,
+ * which plain in-degree zero would otherwise drop from the root's reach. A
+ * nested component is reached through the top-level component that contains
+ * it, so for this purpose an edge from a nested component counts as an edge
+ * from its top-level host.
  * </p>
  */
 public class BomRenderer {
@@ -696,8 +706,15 @@ public class BomRenderer {
      * {@link DependencyEdge}s.
      *
      * <ul>
-     * <li>The main component depends on every top-level component that no
-     * edge points to (the others are reached through their dependents).</li>
+     * <li>The main component depends on every top-level component whose
+     * strongly connected component (SCC) in the top-level dependency graph is
+     * a source, i.e. no edge enters it from a different SCC (the others are
+     * reached through their dependents). An edge from a nested component
+     * counts as an edge from its top-level host, through which the nested
+     * component is reached. On an acyclic graph this is exactly
+     * the in-degree-zero components; a cycle that nothing outside it points to
+     * is named in full, member by member, rather than dropped from the root's
+     * reach.</li>
      * <li>Every edge's parent gets an entry listing the bom-refs of its
      * children, each once.</li>
      * <li>Every other package component whose dependencies are known, and
@@ -717,7 +734,10 @@ public class BomRenderer {
         // Children kept as bom-refs in a sorted set: two ids of one merged
         // top-level component resolve to one ref, listed once.
         Map<Component, Set<String>> childRefsByParent = new IdentityHashMap<>();
-        Set<Component> edgeTargets = Collections.newSetFromMap(new IdentityHashMap<>());
+        // The top-level graph the root's dependencies are chosen from: an
+        // edge from a nested component is attributed to its top-level host.
+        Map<Component, Component> hostOf = topLevelHosts(ctx.components);
+        Map<Component, List<Component>> adjacency = new IdentityHashMap<>();
         for (DependencyEdge edge : model.dependencyEdges()) {
             Component parent = ctx.byId.get(edge.parent());
             Component child = ctx.byId.get(edge.child());
@@ -725,14 +745,19 @@ public class BomRenderer {
                 continue;
             }
             childRefsByParent.computeIfAbsent(parent, k -> new TreeSet<>()).add(child.getBomRef());
-            edgeTargets.add(child);
+            Component host = hostOf.get(parent);
+            if (host != null) {
+                adjacency.computeIfAbsent(host, k -> new ArrayList<>()).add(child);
+            }
         }
 
         List<Dependency> dependencies = new ArrayList<>(ctx.packages.size() + ctx.components.size() + 1);
         Set<String> emitted = new HashSet<>();
         Set<String> mainChildren = new TreeSet<>();
+        Map<Component, Integer> sccIndex = stronglyConnectedComponents(ctx.components, adjacency);
+        Set<Integer> nonSourceSccs = nonSourceSccs(adjacency, sccIndex);
         for (Component comp : ctx.components) {
-            if (!edgeTargets.contains(comp)) {
+            if (!nonSourceSccs.contains(sccIndex.get(comp))) {
                 mainChildren.add(comp.getBomRef());
             }
         }
@@ -756,6 +781,152 @@ public class BomRenderer {
         }
         dependencies.sort(Comparator.comparing(Dependency::getRef));
         bom.setDependencies(dependencies);
+    }
+
+    /**
+     * Maps every top-level component, and every component nested in one at
+     * any depth, to its top-level component. Identity-keyed, since components
+     * compare by value.
+     *
+     * @param topLevel the top-level components, their nested lists attached
+     * @return each component's top-level host (a top-level component maps to
+     *         itself)
+     */
+    private static Map<Component, Component> topLevelHosts(Collection<Component> topLevel) {
+        Map<Component, Component> hostOf = new IdentityHashMap<>();
+        Deque<Component> pending = new ArrayDeque<>();
+        for (Component host : topLevel) {
+            pending.push(host);
+            while (!pending.isEmpty()) {
+                Component comp = pending.pop();
+                hostOf.put(comp, host);
+                if (comp.getComponents() != null) {
+                    comp.getComponents().forEach(pending::push);
+                }
+            }
+        }
+        return hostOf;
+    }
+
+    /**
+     * Finds every SCC that an edge enters from a different SCC: the ones that
+     * are <em>not</em> sources of the top-level dependency graph. Edges within
+     * one SCC, including a self-loop, never disqualify it.
+     *
+     * @param adjacency the top-level dependency graph: each top-level
+     *        component's outgoing edges, nested components' edges attributed
+     *        to their host
+     * @param sccIndex each top-level component's SCC index, from
+     *        {@link #stronglyConnectedComponents}
+     * @return the SCC indices that are not sources
+     */
+    private static Set<Integer> nonSourceSccs(
+            Map<Component, List<Component>> adjacency, Map<Component, Integer> sccIndex) {
+        Set<Integer> nonSource = new HashSet<>();
+        for (Map.Entry<Component, List<Component>> entry : adjacency.entrySet()) {
+            Integer parentScc = sccIndex.get(entry.getKey());
+            for (Component child : entry.getValue()) {
+                Integer childScc = sccIndex.get(child);
+                if (childScc != null && !childScc.equals(parentScc)) {
+                    nonSource.add(childScc);
+                }
+            }
+        }
+        return nonSource;
+    }
+
+    /**
+     * Assigns every node in {@code nodes} the index of its strongly connected
+     * component (SCC) in the graph described by {@code adjacency}, restricted
+     * to edges between members of {@code nodes} (an edge to or from a node
+     * outside the set, e.g. a nested component, is ignored).
+     *
+     * <p>
+     * Iterative Tarjan's algorithm, O(V+E): recursion depth would otherwise be
+     * bounded by the number of components, which reaches the thousands on a
+     * large assembly. Components compare by value, so every map and set here
+     * is identity-based.
+     * </p>
+     *
+     * @param nodes the components to index, e.g. the top-level components
+     * @param adjacency each component's outgoing edges
+     * @return each node's SCC index, arbitrary but consistent: two nodes have
+     *         the same index exactly when they are in the same SCC
+     */
+    private static Map<Component, Integer> stronglyConnectedComponents(
+            Collection<Component> nodes, Map<Component, List<Component>> adjacency) {
+        Set<Component> nodeSet = Collections.newSetFromMap(new IdentityHashMap<>());
+        nodeSet.addAll(nodes);
+
+        Map<Component, Integer> index = new IdentityHashMap<>();
+        Map<Component, Integer> lowlink = new IdentityHashMap<>();
+        Map<Component, Integer> sccOf = new IdentityHashMap<>();
+        Deque<Component> onStack = new ArrayDeque<>();
+        Set<Component> onStackSet = Collections.newSetFromMap(new IdentityHashMap<>());
+        int nextIndex = 0;
+        int nextScc = 0;
+
+        Deque<TarjanFrame> work = new ArrayDeque<>();
+        for (Component root : nodes) {
+            if (index.containsKey(root)) {
+                continue;
+            }
+            work.push(new TarjanFrame(root));
+            while (!work.isEmpty()) {
+                TarjanFrame frame = work.peek();
+                Component v = frame.node;
+                if (!index.containsKey(v)) {
+                    index.put(v, nextIndex);
+                    lowlink.put(v, nextIndex);
+                    nextIndex++;
+                    onStack.push(v);
+                    onStackSet.add(v);
+                }
+                List<Component> neighbors = adjacency.getOrDefault(v, List.of());
+                boolean descended = false;
+                while (frame.position < neighbors.size()) {
+                    Component w = neighbors.get(frame.position++);
+                    if (!nodeSet.contains(w)) {
+                        continue;
+                    }
+                    if (!index.containsKey(w)) {
+                        work.push(new TarjanFrame(w));
+                        descended = true;
+                        break;
+                    } else if (onStackSet.contains(w)) {
+                        lowlink.put(v, Math.min(lowlink.get(v), index.get(w)));
+                    }
+                }
+                if (descended) {
+                    continue;
+                }
+                work.pop();
+                if (!work.isEmpty()) {
+                    Component parent = work.peek().node;
+                    lowlink.put(parent, Math.min(lowlink.get(parent), lowlink.get(v)));
+                }
+                if (lowlink.get(v).equals(index.get(v))) {
+                    int scc = nextScc++;
+                    Component member;
+                    do {
+                        member = onStack.pop();
+                        onStackSet.remove(member);
+                        sccOf.put(member, scc);
+                    } while (member != v);
+                }
+            }
+        }
+        return sccOf;
+    }
+
+    /** One stack frame of the iterative Tarjan walk: a node and its next unvisited neighbor. */
+    private static final class TarjanFrame {
+        final Component node;
+        int position;
+
+        TarjanFrame(Component node) {
+            this.node = node;
+        }
     }
 
     /**
