@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
@@ -744,6 +745,7 @@ class BomRendererTest {
         Map<String, List<String>> deps = dependencyMap(new BomRenderer().render(model));
 
         assertEquals(List.of(), deps.get(Y.toPurl().toString()));
+        assertEquals(List.of(Y.toPurl().toString()), deps.get(MAIN_REF), "a skipped edge disqualifies no one");
     }
 
     @Test
@@ -765,5 +767,158 @@ class BomRendererTest {
         assertNotEquals(mainRef, topComp.getBomRef(),
                 "Component in components[] must have a unique bom-ref distinct from metadata.component");
         assertEquals(mainRef + "#2", topComp.getBomRef());
+    }
+
+    // ---- Source-SCC root set ----
+
+    /**
+     * A cycle nothing outside it points to is named in full: there is no
+     * first member to pick. The cycle's own edges are kept, and a component
+     * only the cycle depends on is reached through it.
+     */
+    @Test
+    void rootDependsOnEveryMemberOfASourceCycle() {
+        ArtifactCoords a = ArtifactCoords.of("com.example", "cyc-a", "1.0");
+        ArtifactCoords b = ArtifactCoords.of("com.example", "cyc-b", "1.0");
+        ArtifactCoords c = ArtifactCoords.of("com.example", "cyc-c", "1.0");
+        ArtifactCoords d = ArtifactCoords.of("com.example", "below-cycle", "1.0");
+        PackageComponent compA = PackageComponent.of(a, "lib/a.jar", "ha");
+        PackageComponent compB = PackageComponent.of(b, "lib/b.jar", "hb");
+        PackageComponent compC = PackageComponent.of(c, "lib/c.jar", "hc");
+        PackageComponent compD = PackageComponent.of(d, "lib/d.jar", "hd");
+        AssemblyComponents model = modelOf(List.of(compA, compB, compC, compD));
+        model.addDependencyEdge(new DependencyEdge(compA.id(), compB.id()));
+        model.addDependencyEdge(new DependencyEdge(compB.id(), compC.id()));
+        model.addDependencyEdge(new DependencyEdge(compC.id(), compA.id()));
+        model.addDependencyEdge(new DependencyEdge(compA.id(), compD.id()));
+        model.addDependencyEdge(new DependencyEdge(compB.id(), compD.id()));
+
+        Map<String, List<String>> deps = dependencyMap(new BomRenderer().render(model));
+
+        String pa = a.toPurl().toString(), pb = b.toPurl().toString();
+        String pc = c.toPurl().toString(), pd = d.toPurl().toString();
+        assertEquals(Stream.of(pa, pb, pc).sorted().toList(), deps.get(MAIN_REF));
+        assertEquals(Stream.of(pb, pd).sorted().toList(), deps.get(pa));
+        assertEquals(Stream.of(pc, pd).sorted().toList(), deps.get(pb));
+        assertEquals(List.of(pa), deps.get(pc));
+    }
+
+    @Test
+    void rootDependsOnNoMemberOfAReferencedCycle() {
+        ArtifactCoords a = ArtifactCoords.of("com.example", "cyc-a", "1.0");
+        ArtifactCoords b = ArtifactCoords.of("com.example", "cyc-b", "1.0");
+        ArtifactCoords c = ArtifactCoords.of("com.example", "above-cycle", "1.0");
+        PackageComponent compA = PackageComponent.of(a, "lib/a.jar", "ha");
+        PackageComponent compB = PackageComponent.of(b, "lib/b.jar", "hb");
+        PackageComponent compC = PackageComponent.of(c, "lib/c.jar", "hc");
+        AssemblyComponents model = modelOf(List.of(compA, compB, compC));
+        model.addDependencyEdge(new DependencyEdge(compC.id(), compA.id()));
+        model.addDependencyEdge(new DependencyEdge(compA.id(), compB.id()));
+        model.addDependencyEdge(new DependencyEdge(compB.id(), compA.id()));
+
+        Bom bom = new BomRenderer().render(model);
+
+        assertEquals(List.of(c.toPurl().toString()), dependencyMap(bom).get(MAIN_REF),
+                "the cycle is reached through its only dependent");
+    }
+
+    @Test
+    void selfLoopDoesNotRemoveComponentFromRoot() {
+        ArtifactCoords a = ArtifactCoords.of("com.example", "self-loop", "1.0");
+        PackageComponent compA = PackageComponent.of(a, "lib/a.jar", "ha");
+        AssemblyComponents model = modelOf(List.of(compA));
+        model.addDependencyEdge(new DependencyEdge(compA.id(), compA.id()));
+
+        Bom bom = new BomRenderer().render(model);
+
+        assertEquals(List.of(a.toPurl().toString()), dependencyMap(bom).get(MAIN_REF));
+    }
+
+    /**
+     * An edge from a nested component counts as an edge from its top-level
+     * host: the top-level child is reached through the host, which stays a
+     * root dependency.
+     */
+    @Test
+    void edgeFromANestedComponentDisqualifiesItsTopLevelChild() {
+        ArtifactCoords hostCoords = ArtifactCoords.of("com.example", "shaded-host", "1.0");
+        ArtifactCoords nestedCoords = ArtifactCoords.of("com.example", "bundled", "1.0");
+        ArtifactCoords x = ArtifactCoords.of("com.example", "nested-target", "1.0");
+        PackageComponent nested = new PackageComponent(nestedCoords, null, null, List.of(), List.of());
+        PackageComponent host = new PackageComponent(hostCoords, "lib/shaded.jar", "hs",
+                List.of(), List.of(nested));
+        PackageComponent compX = PackageComponent.of(x, "lib/x.jar", "hx");
+        AssemblyComponents model = modelOf(List.of(host, compX));
+        model.addDependencyEdge(new DependencyEdge(nested.id(), compX.id()));
+
+        Bom bom = new BomRenderer().render(model);
+
+        assertEquals(List.of(hostCoords.toPurl().toString()), dependencyMap(bom).get(MAIN_REF));
+    }
+
+    /**
+     * A cycle that closes through a host's nested component (nested -> x ->
+     * host) is a source cycle of the top-level graph: both the host and x are
+     * named, rather than each disqualifying the other and stranding both.
+     */
+    @Test
+    void cycleThroughANestedComponentIsASourceCycle() {
+        ArtifactCoords hostCoords = ArtifactCoords.of("com.example", "shaded-host", "1.0");
+        ArtifactCoords nestedCoords = ArtifactCoords.of("com.example", "bundled", "1.0");
+        ArtifactCoords x = ArtifactCoords.of("com.example", "nested-target", "1.0");
+        PackageComponent nested = new PackageComponent(nestedCoords, null, null, List.of(), List.of());
+        PackageComponent host = new PackageComponent(hostCoords, "lib/shaded.jar", "hs",
+                List.of(), List.of(nested));
+        PackageComponent compX = PackageComponent.of(x, "lib/x.jar", "hx");
+        AssemblyComponents model = modelOf(List.of(host, compX));
+        model.addDependencyEdge(new DependencyEdge(nested.id(), compX.id()));
+        model.addDependencyEdge(new DependencyEdge(compX.id(), host.id()));
+
+        Bom bom = new BomRenderer().render(model);
+
+        assertEquals(Stream.of(hostCoords, x).map(coords -> coords.toPurl().toString()).sorted().toList(),
+                dependencyMap(bom).get(MAIN_REF));
+    }
+
+    /**
+     * An edge from a nested component to its own host is a self-loop of the
+     * host in the top-level graph, so it must not disqualify the host.
+     */
+    @Test
+    void edgeFromANestedComponentToItsOwnHostKeepsTheHostARootDependency() {
+        ArtifactCoords hostCoords = ArtifactCoords.of("com.example", "shaded-host", "1.0");
+        ArtifactCoords nestedCoords = ArtifactCoords.of("com.example", "bundled", "1.0");
+        PackageComponent nested = new PackageComponent(nestedCoords, null, null, List.of(), List.of());
+        PackageComponent host = new PackageComponent(hostCoords, "lib/shaded.jar", "hs",
+                List.of(), List.of(nested));
+        AssemblyComponents model = modelOf(List.of(host));
+        model.addDependencyEdge(new DependencyEdge(nested.id(), host.id()));
+
+        Bom bom = new BomRenderer().render(model);
+
+        assertEquals(List.of(hostCoords.toPurl().toString()), dependencyMap(bom).get(MAIN_REF));
+    }
+
+    @Test
+    void longChainDoesNotOverflowTheStack() {
+        // Comfortably past the default JVM thread stack size (usually a few
+        // thousand frames deep for a method with this many locals): a
+        // recursive implementation must fail this test with a
+        // StackOverflowError, not merely run slowly.
+        int n = 200_000;
+        List<PackageComponent> chain = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            chain.add(PackageComponent.of(
+                    ArtifactCoords.of("com.example", "chain" + i, "1.0"), "lib/chain" + i + ".jar", "h" + i));
+        }
+        AssemblyComponents model = modelOf(new ArrayList<>(chain));
+        for (int i = 0; i < n - 1; i++) {
+            model.addDependencyEdge(new DependencyEdge(chain.get(i).id(), chain.get(i + 1).id()));
+        }
+
+        Bom bom = new BomRenderer().render(model);
+
+        String c0 = ArtifactCoords.of("com.example", "chain0", "1.0").toPurl().toString();
+        assertEquals(List.of(c0), dependencyMap(bom).get(MAIN_REF));
     }
 }
