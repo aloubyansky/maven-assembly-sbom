@@ -10,6 +10,7 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -23,6 +24,7 @@ import org.cyclonedx.model.Hash;
 import org.cyclonedx.model.LicenseChoice;
 import org.cyclonedx.model.Metadata;
 import org.cyclonedx.model.OrganizationalEntity;
+import org.cyclonedx.model.Property;
 import org.cyclonedx.model.component.evidence.Identity;
 import org.cyclonedx.model.component.evidence.Method;
 import org.cyclonedx.model.component.evidence.Occurrence;
@@ -42,8 +44,18 @@ import org.cyclonedx.model.metadata.ToolInformation;
  * {@link PackageComponent}s share the same {@code ref.toPurl().toString()},
  * only the first creates a component and subsequent occurrences append an
  * {@link Occurrence} to the existing component's evidence (first-wins for
- * hash/licenses, first non-null for identity). Nested components are emitted per-instance without
- * deduplication.
+ * hash/licenses, first non-null for identity, union for properties).
+ * Nested components are emitted per-instance without deduplication.
+ * </p>
+ *
+ * <p>
+ * Properties of duplicate-PURL instances are unioned, each distinct
+ * {@code (name, value)} pair once, rather than taken from the first
+ * instance: a property one instance carries must not be lost. A merged
+ * component can therefore carry several values for one name, including ones
+ * that disagree (e.g. {@code true} from one instance and {@code false} from
+ * another). A producer whose property is a single-valued fact should expect
+ * that, or name the property so that differing instances do not collide.
  * </p>
  *
  * <h2>Bom-refs</h2>
@@ -245,6 +257,7 @@ public class BomRenderer {
                     appendOccurrence(existing, pkg.archivePath());
                     applyIdentityIfAbsent(existing, pkg);
                     applyLicensesIfAbsent(existing, CycloneDxLicenses.toLicenseChoice(pkg.licenses()));
+                    mergeProperties(existing, pkg.properties());
                 } else {
                     Component comp = createPackageComponent(pkg, ctx);
                     topLevelById.put(purl, comp);
@@ -286,6 +299,9 @@ public class BomRenderer {
         comp.setEvidence(buildPackageEvidence(pkg));
         LicenseChoice licenses = CycloneDxLicenses.toLicenseChoice(pkg.licenses());
         applyLicensesIfAbsent(comp, licenses);
+        if (!pkg.properties().isEmpty()) {
+            comp.setProperties(toProperties(pkg.properties()));
+        }
 
         // Store nested components for later attachment
         if (!pkg.nested().isEmpty()) {
@@ -343,6 +359,21 @@ public class BomRenderer {
             evidence.setIdentities(List.of(identity));
         }
         return evidence;
+    }
+
+    /**
+     * Maps neutral {@link ComponentProperty} values to CycloneDX
+     * {@link Property} objects, preserving order.
+     *
+     * @param properties the neutral properties to convert; never {@code null}
+     * @return the equivalent CycloneDX properties
+     */
+    private static List<Property> toProperties(Collection<ComponentProperty> properties) {
+        List<Property> result = new ArrayList<>(properties.size());
+        for (ComponentProperty property : properties) {
+            result.add(new Property(property.name(), property.value()));
+        }
+        return result;
     }
 
     /**
@@ -414,6 +445,32 @@ public class BomRenderer {
         Occurrence occ = new Occurrence();
         occ.setLocation(archivePath);
         evidence.addOccurrence(occ);
+    }
+
+    /**
+     * Unions a later duplicate-purl instance's properties into an
+     * already-rendered component, deduplicated by {@code (name, value)}.
+     *
+     * <p>
+     * Unlike identity and licenses, which are first-wins, properties are
+     * merged from every occurrence: a producer could attach a property (e.g.
+     * a visibility fact) to only one of several duplicate-purl instances, and
+     * dropping it there would under-report what that fact asserts.
+     * </p>
+     */
+    private void mergeProperties(Component existing, List<ComponentProperty> properties) {
+        if (properties.isEmpty()) {
+            return;
+        }
+        Set<ComponentProperty> merged = new LinkedHashSet<>();
+        if (existing.getProperties() != null) {
+            // Rendered from ComponentProperty values, so name and value are non-null.
+            for (Property property : existing.getProperties()) {
+                merged.add(new ComponentProperty(property.getName(), property.getValue()));
+            }
+        }
+        merged.addAll(properties);
+        existing.setProperties(toProperties(merged));
     }
 
     /**

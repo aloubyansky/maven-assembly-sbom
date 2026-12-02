@@ -921,4 +921,97 @@ class BomRendererTest {
         String c0 = ArtifactCoords.of("com.example", "chain0", "1.0").toPurl().toString();
         assertEquals(List.of(c0), dependencyMap(bom).get(MAIN_REF));
     }
+
+    @Test
+    void rendersNeutralPropertiesOntoTheComponent() {
+        PackageComponent compX = PackageComponent.of(X, "lib/x.jar", "hx")
+                .withProperties(List.of(
+                        new ComponentProperty("jboss-modules:exports", "true"),
+                        new ComponentProperty("jboss-modules:optional", "false")));
+        AssemblyComponents model = modelOf(List.of(compX));
+
+        Bom bom = new BomRenderer().render(model);
+
+        Component comp = topLevel(bom, "x");
+        assertNotNull(comp.getProperties());
+        assertEquals(2, comp.getProperties().size());
+        assertTrue(comp.getProperties().stream()
+                .anyMatch(p -> "jboss-modules:exports".equals(p.getName()) && "true".equals(p.getValue())));
+        assertTrue(comp.getProperties().stream()
+                .anyMatch(p -> "jboss-modules:optional".equals(p.getName()) && "false".equals(p.getValue())));
+    }
+
+    @Test
+    void rendersNoPropertiesElementWhenThereAreNone() {
+        PackageComponent compX = PackageComponent.of(X, "lib/x.jar", "hx");
+        AssemblyComponents model = modelOf(List.of(compX));
+
+        Bom bom = new BomRenderer().render(model);
+
+        Component comp = topLevel(bom, "x");
+        assertTrue(comp.getProperties() == null || comp.getProperties().isEmpty());
+    }
+
+    @Test
+    void rendersPropertiesOfANestedComponent() {
+        PackageComponent nested = PackageComponent.of(Y, null, null, false)
+                .withProperties(List.of(new ComponentProperty("jboss-modules:exports", "true")));
+        PackageComponent shaded = new PackageComponent(SHADED, "lib/shaded.jar", "hs", List.of(), List.of(nested));
+        AssemblyComponents model = modelOf(List.of(shaded));
+
+        Bom bom = new BomRenderer().render(model);
+
+        Component comp = topLevel(bom, "shaded").getComponents().get(0);
+        assertEquals("y", comp.getName());
+        assertNotNull(comp.getProperties());
+        assertEquals(1, comp.getProperties().size());
+        assertEquals("jboss-modules:exports", comp.getProperties().get(0).getName());
+        assertEquals("true", comp.getProperties().get(0).getValue());
+        assertNull(topLevel(bom, "shaded").getProperties());
+    }
+
+    /**
+     * Occurrence merge must union properties from the later duplicate-purl
+     * instance, not silently drop them: a missing visibility fact is the
+     * dangerous direction for a consumer reading properties off the
+     * component.
+     */
+    @Test
+    void occurrenceMergeUnionsPropertiesFromBothInstances() {
+        PackageComponent pkg1 = PackageComponent.of(X, "lib/x.jar", "hx")
+                .withProperties(List.of(new ComponentProperty("jboss-modules:module", "a")));
+        PackageComponent pkg2 = PackageComponent.of(X, "other/x.jar", "hx")
+                .withProperties(List.of(new ComponentProperty("jboss-modules:module", "b")));
+        AssemblyComponents model = modelOf(List.of(pkg1, pkg2));
+
+        Bom bom = new BomRenderer().render(model);
+
+        Component comp = topLevel(bom, "x");
+        assertNotNull(comp.getProperties());
+        assertEquals(2, comp.getProperties().size());
+        assertTrue(comp.getProperties().stream()
+                .anyMatch(p -> "jboss-modules:module".equals(p.getName()) && "a".equals(p.getValue())));
+        assertTrue(comp.getProperties().stream()
+                .anyMatch(p -> "jboss-modules:module".equals(p.getName()) && "b".equals(p.getValue())));
+    }
+
+    /**
+     * Occurrence merge deduplicates properties by {@code (name, value)}: an
+     * identical property repeated across instances must not be duplicated in
+     * the merged list.
+     */
+    @Test
+    void occurrenceMergeDeduplicatesIdenticalProperties() {
+        PackageComponent pkg1 = PackageComponent.of(X, "lib/x.jar", "hx")
+                .withProperties(List.of(new ComponentProperty("jboss-modules:module", "a")));
+        PackageComponent pkg2 = PackageComponent.of(X, "other/x.jar", "hx")
+                .withProperties(List.of(new ComponentProperty("jboss-modules:module", "a")));
+        AssemblyComponents model = modelOf(List.of(pkg1, pkg2));
+
+        Bom bom = new BomRenderer().render(model);
+
+        Component comp = topLevel(bom, "x");
+        assertNotNull(comp.getProperties());
+        assertEquals(1, comp.getProperties().size());
+    }
 }
