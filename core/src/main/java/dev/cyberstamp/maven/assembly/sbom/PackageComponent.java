@@ -1,5 +1,6 @@
 package dev.cyberstamp.maven.assembly.sbom;
 
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 
@@ -22,25 +23,49 @@ import java.util.Objects;
  * @param id the id of this copy (see {@link AssemblyComponent#id()});
  *        {@code null} gets a {@link ComponentId#generate() generated} one.
  *        Every {@code with*} copy keeps it.
+ * @param properties the {@link ComponentProperty} values attached to this
+ *        component, in order, each distinct {@code (name, value)} pair once
+ *        (defensively copied, a repeated pair dropped after its first
+ *        occurrence; {@code null} becomes empty). One name may carry several
+ *        values.
  */
 public record PackageComponent(PackageRef ref, String archivePath, String hash,
         List<LicenseInfo> licenses, List<AssemblyComponent> nested, boolean dependenciesKnown,
-        Identification identification, ComponentId id)
+        Identification identification, ComponentId id, List<ComponentProperty> properties)
         implements
             AssemblyComponent {
 
     /**
-     * Requires a non-null {@code ref}, defensively copies the license and
-     * nested lists (a {@code null} list becomes empty) and generates an id
-     * when none is given.
+     * Requires a non-null {@code ref}, defensively copies the license,
+     * nested and properties lists (a {@code null} list becomes empty),
+     * dropping a repeated property, and generates an id when none is given.
      */
     public PackageComponent {
         Objects.requireNonNull(ref, "ref");
         licenses = licenses == null ? List.of() : List.copyOf(licenses);
         nested = nested == null ? List.of() : List.copyOf(nested);
+        properties = properties == null ? List.of() : List.copyOf(new LinkedHashSet<>(properties));
         if (id == null) {
             id = ComponentId.generate();
         }
+    }
+
+    /**
+     * Backward-compatible constructor with no {@link #properties()}.
+     *
+     * @param ref the package identity; never {@code null}
+     * @param archivePath the path within the assembly, or {@code null}
+     * @param hash the content hash, or {@code null}
+     * @param licenses the attached licenses ({@code null} becomes empty)
+     * @param nested the nested components ({@code null} becomes empty)
+     * @param dependenciesKnown whether this component's dependencies are known
+     * @param identification how this component was identified, or {@code null}
+     * @param id the id of this copy, or {@code null} to generate one
+     */
+    public PackageComponent(PackageRef ref, String archivePath, String hash,
+            List<LicenseInfo> licenses, List<AssemblyComponent> nested, boolean dependenciesKnown,
+            Identification identification, ComponentId id) {
+        this(ref, archivePath, hash, licenses, nested, dependenciesKnown, identification, id, List.of());
     }
 
     /**
@@ -139,7 +164,7 @@ public record PackageComponent(PackageRef ref, String archivePath, String hash,
     /**
      * Returns a copy of this component with the given licenses, preserving all
      * other attributes (including {@link #dependenciesKnown()},
-     * {@link #identification()} and {@link #id()}).
+     * {@link #identification()}, {@link #id()} and {@link #properties()}).
      *
      * @param licenses the licenses to attach
      * @return this component, or a copy with the given licenses
@@ -149,13 +174,13 @@ public record PackageComponent(PackageRef ref, String archivePath, String hash,
             return this;
         }
         return new PackageComponent(ref, archivePath, hash, licenses, nested, dependenciesKnown,
-                identification, id);
+                identification, id, properties);
     }
 
     /**
      * Returns a copy of this component with the given nested components,
      * preserving all other attributes (including {@link #dependenciesKnown()},
-     * {@link #identification()} and {@link #id()}).
+     * {@link #identification()}, {@link #id()} and {@link #properties()}).
      *
      * @param nested the nested components
      * @return this component, or a copy with the given nested components
@@ -165,12 +190,13 @@ public record PackageComponent(PackageRef ref, String archivePath, String hash,
             return this;
         }
         return new PackageComponent(ref, archivePath, hash, licenses, nested, dependenciesKnown,
-                identification, id);
+                identification, id, properties);
     }
 
     /**
      * Returns a copy of this component declaring whether its dependencies are
-     * known, preserving all other attributes (including {@link #id()}).
+     * known, preserving all other attributes (including {@link #id()} and
+     * {@link #properties()}).
      *
      * @param known whether this component's dependencies are known
      * @return this component, or a copy with the given flag
@@ -179,7 +205,24 @@ public record PackageComponent(PackageRef ref, String archivePath, String hash,
         if (known == dependenciesKnown) {
             return this;
         }
-        return new PackageComponent(ref, archivePath, hash, licenses, nested, known, identification, id);
+        return new PackageComponent(ref, archivePath, hash, licenses, nested, known, identification, id,
+                properties);
+    }
+
+    /**
+     * Returns a copy of this component with the given properties, preserving
+     * all other attributes (including {@link #dependenciesKnown()},
+     * {@link #identification()} and {@link #id()}).
+     *
+     * @param properties the properties to attach
+     * @return this component, or a copy with the given properties
+     */
+    public PackageComponent withProperties(List<ComponentProperty> properties) {
+        if (sameOrBothEmpty(properties, this.properties)) {
+            return this;
+        }
+        return new PackageComponent(ref, archivePath, hash, licenses, nested, dependenciesKnown,
+                identification, id, properties);
     }
 
     /**

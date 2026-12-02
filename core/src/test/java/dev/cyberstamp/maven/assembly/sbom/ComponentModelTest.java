@@ -2,6 +2,7 @@ package dev.cyberstamp.maven.assembly.sbom;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.util.ArrayList;
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
@@ -150,5 +151,48 @@ class ComponentModelTest {
         AssemblyComponent file = new FileComponent("f", null, List.of());
         assertTrue(pkg instanceof PackageComponent);
         assertTrue(file instanceof FileComponent);
+    }
+
+    @Test
+    void packageComponentDefaultsToNoProperties() {
+        PackageComponent pc = new PackageComponent(X, "lib/x.jar", "h", List.of(), List.of(), true, null);
+        assertTrue(pc.properties().isEmpty());
+    }
+
+    @Test
+    void withPropertiesKeepsTheComponentId() {
+        PackageComponent pc = PackageComponent.of(X, "lib/x.jar", "h");
+        List<ComponentProperty> properties = List.of(new ComponentProperty("jboss-modules:exports", "true"));
+        PackageComponent withProps = pc.withProperties(properties);
+        assertEquals(pc.id(), withProps.id());
+        assertEquals(properties, withProps.properties());
+    }
+
+    @Test
+    void packageComponentCopiesThePropertyListDefensively() {
+        List<ComponentProperty> properties = new ArrayList<>();
+        properties.add(new ComponentProperty("jboss-modules:exports", "true"));
+        PackageComponent pc = new PackageComponent(X, null, null, List.of(), List.of(), true, null, null, properties);
+        properties.add(new ComponentProperty("jboss-modules:optional", "false"));
+        assertEquals(1, pc.properties().size());
+    }
+
+    @Test
+    void everyCopyMethodKeepsTheProperties() {
+        List<ComponentProperty> properties = List.of(new ComponentProperty("jboss-modules:exports", "true"));
+        PackageComponent copy = PackageComponent.of(X, "lib/x.jar", "h")
+                .withProperties(properties)
+                .withLicenses(List.of(LicenseInfo.spdx("Apache-2.0")))
+                .withNested(List.of(PackageComponent.of(ArtifactCoords.of("org.example", "y", "1.0"), null, null)))
+                .withDependenciesKnown(false);
+        assertEquals(properties, copy.properties());
+    }
+
+    @Test
+    void packageComponentDropsARepeatedPropertyKeepingOrder() {
+        ComponentProperty a = new ComponentProperty("jboss-modules:module", "a");
+        ComponentProperty b = new ComponentProperty("jboss-modules:module", "b");
+        PackageComponent pc = PackageComponent.of(X, "lib/x.jar", "h").withProperties(List.of(a, b, a));
+        assertEquals(List.of(a, b), pc.properties(), "one name keeps several values; a repeated pair is dropped");
     }
 }
