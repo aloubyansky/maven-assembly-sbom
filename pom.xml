@@ -31,12 +31,14 @@
 
     <modules>
         <module>core</module>
+        <module>compare</module>
         <module>handler</module>
         <module>maven-plugin</module>
     </modules>
 
     <properties>
         <assembly.plugin.version>3.8.0</assembly.plugin.version>
+        <commons-compress.version>1.28.0</commons-compress.version>
         <commons.io.version>2.22.0</commons.io.version>
         <cyclonedx.version>13.5.0</cyclonedx.version>
         <jackson.version>2.22.2</jackson.version>
@@ -65,6 +67,11 @@
 
     <dependencyManagement>
         <dependencies>
+            <dependency>
+                <groupId>org.apache.commons</groupId>
+                <artifactId>commons-compress</artifactId>
+                <version>${commons-compress.version}</version>
+            </dependency>
             <dependency>
                 <groupId>com.fasterxml.jackson.core</groupId>
                 <artifactId>jackson-databind</artifactId>

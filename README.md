@@ -12,7 +12,7 @@ Generates [CycloneDX](https://cyclonedx.org/) Software Bills of Materials (SBOMs
 The project includes two SBOM generators:
 
 - **[Assembly Handler](#assembly-handler)** (`assembly-sbom-handler`) — a `ContainerDescriptorHandler` that plugs into the [Maven Assembly Plugin](https://maven.apache.org/plugins/maven-assembly-plugin/) and generates an SBOM automatically during archive creation.
-- **[Maven Plugin](#maven-plugin)** (`assembly-sbom-maven-plugin`) — a standalone Maven plugin with a `generate` goal for scanning exploded directories (e.g., an exploded WAR) and a `merge` goal for combining multiple CycloneDX SBOMs.
+- **[Maven Plugin](#maven-plugin)** (`assembly-sbom-maven-plugin`) — a standalone Maven plugin with a `generate` goal for scanning exploded directories (e.g., an exploded WAR) and a `merge` goal for combining multiple CycloneDX SBOMs, and `diff` and `audit` goals for comparing SBOMs and auditing distributions.
 
 ## Contents
 
@@ -24,6 +24,7 @@ The project includes two SBOM generators:
 - [Maven Plugin](#maven-plugin)
   - [`generate` Goal](#generate-goal)
   - [`merge` Goal](#merge-goal)
+  - [Comparing and auditing SBOMs](#comparing-and-auditing-sboms)
 - [How It Works](#how-it-works)
   - [Artifact Identification](#artifact-identification)
   - [License Resolution](#license-resolution)
@@ -313,7 +314,7 @@ Setting `attach` to `true` registers the external BOM as an attached Maven proje
 
 ## Maven Plugin
 
-The `assembly-sbom-maven-plugin` provides two goals for projects that need SBOM generation outside the assembly plugin workflow.
+The `assembly-sbom-maven-plugin` provides goals for projects that need SBOM generation outside the assembly plugin workflow.
 
 ### `generate` Goal
 
@@ -396,6 +397,114 @@ Combines multiple CycloneDX SBOMs into a single BOM. This is useful when a proje
 | `schemaVersion` | _(latest)_ | CycloneDX schema version to use for the merged SBOM output, e.g. `1.5` or `1.6`. Defaults to the latest version supported by the integrated CycloneDX Java library |
 
 By default, external SBOM components are added as top-level components alongside the base BOM's components (flat merge). This is appropriate when the external components are peers of the base components (e.g., npm dependencies alongside Maven dependencies in a WAR). Set `nested` to `true` to nest them as sub-components of the parent component instead, which is appropriate when the external SBOM describes contents _inside_ a specific artifact. Dependency entries from external SBOMs are always imported into the merged BOM's dependency section.
+
+### Comparing and auditing SBOMs
+
+The `diff` goal compares two CycloneDX SBOMs and the `audit` goal checks a distribution against an SBOM. Neither needs a project (`mvn` can run them anywhere), and neither fails the build on differences: they write a report and succeed. Reports are written to `report.md` and `report.json` in `outputDirectory` (default `target/sbom-compare`), and a one-line summary per view is logged.
+
+Replace `VERSION` below with the plugin version you use.
+
+#### `diff` Goal
+
+Each input is a CycloneDX SBOM file (`.json` or `.xml`), a distribution (directory, `zip`, `tar.gz`, ...) with an embedded SBOM, or Maven coordinates `groupId:artifactId:version[:extension[:classifier]]` (the file extension, defaulting to `jar`) that are resolved from the project's repositories.
+
+```bash
+# SBOM files
+mvn dev.cyberstamp.maven.assembly.sbom:assembly-sbom-maven-plugin:VERSION:diff \
+    -Dsbom.before=old/bom.cdx.json -Dsbom.after=new/bom.cdx.json
+
+# Released distributions identified by Maven coordinates, with a chosen profile
+mvn dev.cyberstamp.maven.assembly.sbom:assembly-sbom-maven-plugin:VERSION:diff \
+    -Dsbom.before=org.acme:app-dist:1.0:zip -Dsbom.after=org.acme:app-dist:1.1:zip \
+    -Dsbom.profile=licenses
+```
+
+| Parameter | Property | Default | Description |
+|---|---|---|---|
+| `before` | `sbom.before` | _(required)_ | The SBOM before: file, distribution or coordinates |
+| `after` | `sbom.after` | _(required)_ | The SBOM after: file, distribution or coordinates |
+| `profile` | `sbom.profile` | `default` | The [profile](#profiles) selecting the views and their options |
+| `views` | `sbom.views` | _(profile's views)_ | Comma-separated [view](#views) ids that override the profile's views |
+| `beforeDistribution` | `sbom.beforeDistribution` | _(none)_ | A distribution to [audit](#audit-goal) against the before SBOM; the findings are appended to the report as `Audit (before)` |
+| `afterDistribution` | `sbom.afterDistribution` | _(none)_ | Likewise for the after SBOM (`Audit (after)`) |
+| `outputDirectory` | `sbom.outputDirectory` | `${project.build.directory}/sbom-compare` | Where `report.md` and `report.json` are written |
+
+The comparison reports a change only when the content differs: ordering, `bom-ref`s, serial number, timestamps and tool metadata are ignored. SBOMs from other generators (without evidence, hashes, purls or dependencies) load as well; missing data is shown as `—`.
+
+#### `audit` Goal
+
+Checks a distribution (directory, archive or coordinates) against the locations and hashes an SBOM records: locations the SBOM lists that are missing from the distribution, files whose hash differs from the recorded one, and files in the distribution that the SBOM does not record. The SBOM defaults to the one embedded in the distribution (`bom.cdx.json` or `bom.cdx.xml`, at the root or under the single top-level directory); pass `sbom` when there is none.
+
+```bash
+mvn dev.cyberstamp.maven.assembly.sbom:assembly-sbom-maven-plugin:VERSION:audit \
+    -Dsbom.distribution=target/app-1.0-dist.zip
+
+mvn dev.cyberstamp.maven.assembly.sbom:assembly-sbom-maven-plugin:VERSION:audit \
+    -Dsbom.distribution=target/app-exploded -Dsbom.file=target/bom.cdx.json
+```
+
+| Parameter | Property | Default | Description |
+|---|---|---|---|
+| `distribution` | `sbom.distribution` | _(required)_ | The distribution to audit: directory, archive or coordinates |
+| `sbom` | `sbom.file` | _(embedded SBOM)_ | The SBOM to audit against: file or coordinates |
+| `outputDirectory` | `sbom.outputDirectory` | `${project.build.directory}/sbom-compare` | Where `report.md` and `report.json` are written |
+
+#### Views
+
+| View id | Shows |
+|---|---|
+| `inventory` | Components added, removed and with changed versions (option `includeFiles`: also list generic file components, default `true`) |
+| `multiple-versions` | Components present in more than one version, before and after |
+| `licenses` | Changes of declared licenses (option `normalizeExpressions`, default `true`: treat equivalent license expressions as equal) |
+| `identification` | Components whose identification (purl, how they were identified) changed, including packages re-identified at the same location (option `includeConfidence`, default `false`: also compare the identification confidence) |
+| `locations` | Components that moved or are now at more or fewer paths in the distribution |
+| `dependencies` | Added and removed dependency edges |
+
+#### Profiles
+
+| Profile | Views | Options |
+|---|---|---|
+| `default` | `inventory`, `multiple-versions`, `licenses`, `identification`, `locations` | |
+| `licenses` | `licenses` | |
+| `inventory` | `inventory` | `includeFiles=false` |
+| `generator-upgrade` | all of the above plus `dependencies` | `licenses.normalizeExpressions=false`, `identification.includeConfidence=true` |
+
+#### JSON report
+
+`report.json` has the shape
+
+```json
+{
+  "title": "SBOM comparison",
+  "inputs": [ { "role": "before", "source": "...", "subject": "...", "tool": "..." } ],
+  "profile": "default",
+  "results": [
+    {
+      "id": "inventory",
+      "title": "Inventory",
+      "summary": "1 version changes",
+      "tables": [ { "heading": "...", "columns": [ "..." ], "rows": [ [ "..." ] ] } ]
+    }
+  ]
+}
+```
+
+A view without differences has the summary `no changes` and no tables. Appended audits have the ids `audit` and the titles `Audit (before)` and `Audit (after)`. `profile` is `null` in the report of the `audit` goal.
+
+#### Checking a generator upgrade
+
+To see what changes in your SBOM when you upgrade the SBOM generator (the assembly handler, or this plugin's `generate` goal), build the same sources twice with only the generator version changed. The generator version is not a parameter of the goals, so put it in a POM property (e.g. `sbom.generator.version`, used as the `<version>` of the handler dependency of `maven-assembly-plugin`) and set it on the command line:
+
+```bash
+mvn clean package -Dsbom.generator.version=OLD
+cp target/app-1.0-dist.zip target/old-dist.zip     # or copy the generated bom.cdx.json
+mvn clean package -Dsbom.generator.version=NEW
+mvn dev.cyberstamp.maven.assembly.sbom:assembly-sbom-maven-plugin:NEW:diff \
+    -Dsbom.before=target/old-dist.zip -Dsbom.after=target/app-1.0-dist.zip \
+    -Dsbom.profile=generator-upgrade
+```
+
+(Copy outside `target`, or to a name `clean` does not remove, if `clean` would delete it.) Because the sources are unchanged, every reported difference comes from the generator. The same works with the `generate` goal over an exploded directory: run it twice with the plugin at the old and the new version and compare the two generated SBOM files. The `generator-upgrade` profile also compares dependency edges, identification confidence, and the exact wording of license expressions.
 
 ## How It Works
 
@@ -620,7 +729,8 @@ Set `identityEvidence` to `false` to emit no identity evidence of this tool's ow
 |---|---|---|
 | [core](core/) | `assembly-sbom-core` | Core SBOM generation engine — archive analysis, component identification, BOM building and merging |
 | [handler](handler/) | `assembly-sbom-handler` | `ContainerDescriptorHandler` for the Maven Assembly Plugin — delegates to `assembly-sbom-core` |
-| [maven-plugin](maven-plugin/) | `assembly-sbom-maven-plugin` | Maven plugin with `generate` and `merge` goals |
+| [compare](compare/) | `assembly-sbom-compare` | SBOM comparison and distribution audit engine (views, profiles, Markdown and JSON reports), used by the `diff` and `audit` goals |
+| [maven-plugin](maven-plugin/) | `assembly-sbom-maven-plugin` | Maven plugin with `generate`, `merge`, `diff` and `audit` goals |
 
 ## Contributing
 
